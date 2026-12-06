@@ -10,7 +10,7 @@ ICML 2025) for AMD ROCm GPUs, built ahead of time from the
 [Composable Kernel](https://github.com/ROCm/rocm-libraries/tree/develop/projects/composablekernel)
 `ck_tile` SpargeAttention kernels and exposed as a Hugging Face Hub kernel.
 
-The kernel predicts, per 128-token query block, which 128-token key blocks matter
+The kernel predicts, per block of query tokens, which blocks of key tokens matter
 (pooled block means, optional self-similarity gate, top-k or CDF selection) and
 then runs attention over the selected blocks only. Everything runs on the GPU in
 one call: there is no mask to build or pass in.
@@ -31,10 +31,18 @@ Block-sparse attention on the unquantized inputs (`bfloat16` or `float16`).
 This is the recommended entry point: it has no quantization error, so the only
 approximation is the block selection.
 
-### `sparge_sage_attn(q, k, v, ..., qk_dtype="int8")`
+### `sparge_sage_attn(q, k, v, ..., qk_dtype="int8", q_block_tokens=128, k_block_tokens=64, quantize_v=True)`
 
 The same block selection with SageAttention-style quantization: INT8 (default)
-or FP8 `q`/`k` and FP8 `v`. `bfloat16` only.
+or FP8 `q`/`k`.
+
+| argument | default | meaning |
+|---|---|---|
+| `qk_dtype` | `"int8"` | `"int8"` or `"fp8"` quantization of `q` and `k`; `"fp8"` needs `quantize_v=True` |
+| `q_block_tokens` | `128` | query block of the predicted mask, `128` or `256`; `256` needs `simthreshd1 <= 0` |
+| `k_block_tokens` | `64` | key block of the predicted mask |
+| `quantize_v` | `True` | quantize `v` to per-channel FP8 (`bfloat16` inputs); `False` keeps `v` in the input dtype, `bfloat16` or `float16` |
+| `smooth_k` | `True` | subtract the per-channel mean of `k` before quantizing it |
 
 ### `spas_sage2_attn_meansim_topk_cuda(q, k, v, ...)` and `spas_sage2_attn_meansim_cuda(q, k, v, ...)`
 
@@ -62,8 +70,9 @@ build time:
 
 - architecture: gfx950 (MI355X)
 - head dim: 128
-- dtype: `bfloat16` and `float16` (`sparge_attn`), `bfloat16` (`sparge_sage_attn`)
-- block size: 128 tokens for both queries and keys, up to 131072 key tokens
+- dtype: `bfloat16` and `float16`; `sparge_sage_attn` with `quantize_v=True` is `bfloat16` only
+- block size, `sparge_attn`: 128 tokens for queries and keys, up to 131072 key tokens
+- block size, `sparge_sage_attn`: 128 or 256 query tokens, 64 key tokens, up to 65536 key tokens
 - forward only
 
 ## Quickstart

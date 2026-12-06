@@ -27,10 +27,11 @@ INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
 
 # sparge (bf16 / fp16 Q, K, V): batch mode, no logits soft cap, no bias.
 SPARGE_FILTER = "*_batch_*_nlogits_nbias_*"
-# sparge_sage (INT8 or FP8 Q/K, FP8 V): per-warp scales, with and without a causal mask.
+# sparge_sage (INT8 or FP8 Q/K with FP8 V, INT8 Q/K with bf16 / fp16 V): per-warp scales, with
+# and without a causal mask.
 SAGE_INSTANCES = [
     f"fmha_sparge_sage_fwd_d128_{dtype}_batch_perwarp{mask}.cpp"
-    for dtype in ("i8fp8bf16", "fp8bf16")
+    for dtype in ("i8fp8bf16", "fp8bf16", "i8bf16", "i8fp16")
     for mask in ("", "_mask")
 ]
 

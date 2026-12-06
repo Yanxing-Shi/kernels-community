@@ -15,6 +15,7 @@ import pytest
 import torch
 
 BLOCK = 128
+SAGE_K_BLOCK = 64
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs ROCm device")
 
@@ -31,23 +32,25 @@ def sparge():
     return kernels.get_kernel("kernels-community/ck-sparge-attn", version=1)
 
 
-def _pool(x: torch.Tensor) -> torch.Tensor:
-    """Per-block mean of ``[B, H, S, D]`` -> ``[B, H, ceil(S / BLOCK), D]``."""
+def _pool(x: torch.Tensor, block: int = BLOCK) -> torch.Tensor:
+    """Per-block mean of ``[B, H, S, D]`` -> ``[B, H, ceil(S / block), D]``."""
     b, h, s, d = x.shape
-    nb = (s + BLOCK - 1) // BLOCK
-    padded = torch.zeros(b, h, nb * BLOCK, d, dtype=torch.float32, device=x.device)
+    nb = (s + block - 1) // block
+    padded = torch.zeros(b, h, nb * block, d, dtype=torch.float32, device=x.device)
     padded[:, :, :s] = x.float()
-    counts = torch.full((nb,), BLOCK, device=x.device, dtype=torch.float32)
-    counts[-1] = s - (nb - 1) * BLOCK
-    return padded.view(b, h, nb, BLOCK, d).sum(3) / counts.view(1, 1, nb, 1)
+    counts = torch.full((nb,), block, device=x.device, dtype=torch.float32)
+    counts[-1] = s - (nb - 1) * block
+    return padded.view(b, h, nb, block, d).sum(3) / counts.view(1, 1, nb, 1)
 
 
-def _block_map(q, k, *, topk=None, cdfthreshd=None, causal=False, sink=False):
+def _block_map(q, k, *, topk=None, cdfthreshd=None, causal=False, sink=False, q_block=BLOCK, k_block=BLOCK):
     """SpargeAttn block selection with the similarity gate disabled. ``q``/``k`` are BHSD."""
-    scores = _pool(q) @ _pool(k).transpose(-1, -2) * q.shape[-1] ** -0.5
+    scores = _pool(q, q_block) @ _pool(k, k_block).transpose(-1, -2) * q.shape[-1] ** -0.5
     nq, nk = scores.shape[-2:]
     if causal:
-        allowed = torch.ones(nq, nk, dtype=torch.bool, device=q.device).tril()
+        last_q = (torch.arange(nq, device=q.device) + 1) * q_block - 1
+        first_k = torch.arange(nk, device=q.device) * k_block
+        allowed = first_k.unsqueeze(0) <= last_q.unsqueeze(1)
         scores = scores.masked_fill(~allowed, float("-inf"))
     probs = scores.softmax(-1)
     order = probs.sort(-1, descending=True)
@@ -67,7 +70,7 @@ def _block_map(q, k, *, topk=None, cdfthreshd=None, causal=False, sink=False):
     return keep
 
 
-def _reference(q, k, v, *, block_map=None, mask=None, causal=False):
+def _reference(q, k, v, *, block_map=None, mask=None, causal=False, q_block=BLOCK, k_block=BLOCK):
     """Exact fp32 attention over BSHD inputs, optionally restricted to a block map or to a
     per-element ``[b, h, sq, sk]`` mask."""
     b, sq, h, d = q.shape
@@ -78,7 +81,7 @@ def _reference(q, k, v, *, block_map=None, mask=None, causal=False):
     v_ = v.transpose(1, 2).float().repeat_interleave(g, 1)
     attn = q_ @ k_.transpose(-1, -2) / math.sqrt(d)
     if block_map is not None:
-        mask = block_map.repeat_interleave(BLOCK, -2).repeat_interleave(BLOCK, -1)[..., :sq, :sk]
+        mask = block_map.repeat_interleave(q_block, -2).repeat_interleave(k_block, -1)[..., :sq, :sk]
     if mask is not None:
         attn = attn.masked_fill(~mask, float("-inf"))
     if causal:
@@ -290,11 +293,42 @@ def test_sage_topk_matches_block_sparse_reference(sparge, qk_dtype):
     out, sparsity = sparge_sage_attn(
         q, k, v, topk=0.5, pvthreshd=0.0, qk_dtype=qk_dtype, tensor_layout="NHD", return_sparsity=True
     )
-    block_map = _expected_map(q, k, topk=0.5)
-    ref = _reference(q, k, v, block_map=block_map)
+    block_map = _expected_map(q, k, topk=0.5, k_block=SAGE_K_BLOCK)
+    ref = _reference(q, k, v, block_map=block_map, k_block=SAGE_K_BLOCK)
     assert sparsity == pytest.approx(0.5, abs=1e-6)
     cos = torch.nn.functional.cosine_similarity(out.float().flatten(), ref.flatten(), dim=0).item()
     assert cos > (0.98 if qk_dtype == "int8" else 0.95)
+
+
+@pytest.mark.kernels_ci
+@needs_gfx950
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("q_block", [128, 256])
+@pytest.mark.parametrize("causal", [False, True])
+def test_sage_unquantized_v_matches_block_sparse_reference(sparge, dtype, q_block, causal):
+    sparge_sage_attn = sparge.sparge_sage_attn
+
+    q, k, v = _qkv(2, 2000, 2000, 8, 2, dtype)
+    out, sparsity = sparge_sage_attn(
+        q,
+        k,
+        v,
+        topk=0.5,
+        simthreshd1=-1.0,
+        pvthreshd=0.0,
+        is_causal=causal,
+        tensor_layout="NHD",
+        q_block_tokens=q_block,
+        quantize_v=False,
+        return_sparsity=True,
+    )
+    assert out.dtype == dtype
+    geometry = dict(q_block=q_block, k_block=SAGE_K_BLOCK)
+    block_map = _expected_map(q, k, topk=0.5, causal=causal, **geometry)
+    ref = _reference(q, k, v, block_map=block_map, causal=causal, **geometry)
+    assert sparsity == pytest.approx(1.0 - block_map.float().mean().item(), abs=1e-6)
+    cos = torch.nn.functional.cosine_similarity(out.float().flatten(), ref.flatten(), dim=0).item()
+    assert cos > 0.99
 
 
 @needs_gfx950
@@ -332,5 +366,13 @@ def test_rejects_unsupported_inputs(sparge):
         sparge_attn(q, k, v, attn_mask=torch.ones(1))
     with pytest.raises(RuntimeError):
         sparge_attn(q[..., :64], k[..., :64], v[..., :64], tensor_layout="NHD")
-    with pytest.raises(RuntimeError):
+    with pytest.raises(ValueError):
         sparge_sage_attn(q.half(), k.half(), v.half(), tensor_layout="NHD")
+    with pytest.raises(ValueError):
+        sparge_sage_attn(q, k, v, qk_dtype="fp8", quantize_v=False)
+    with pytest.raises(ValueError):
+        sparge_sage_attn(q, k, v, q_block_tokens=64)
+    with pytest.raises(ValueError):
+        sparge_sage_attn(q, k, v, k_block_tokens=128)
+    with pytest.raises(ValueError):
+        sparge_sage_attn(q, k, v, q_block_tokens=256, simthreshd1=0.6)

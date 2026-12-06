@@ -53,7 +53,7 @@ __global__ void quant_v_fp8_kernel(const ck_tile::bf16_t* v,
 namespace {
 
 constexpr int kHeadDim    = 128;
-constexpr int kBlockSize  = 128;
+constexpr int kBlockSize  = 128;  // sparge Q / K routing block
 constexpr int kMaxKBlocks = 1024; // mask-prediction sort capacity emitted by codegen
 
 struct Shape
@@ -67,7 +67,8 @@ Shape check_common(const char* tag,
                    const at::Tensor& v,
                    bool is_causal,
                    float topk,
-                   float cdfthreshd)
+                   float cdfthreshd,
+                   int k_block_size)
 {
     TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda(), tag, ": q/k/v must be on a ROCm device");
     TORCH_CHECK(q.device() == k.device() && q.device() == v.device(),
@@ -101,13 +102,13 @@ Shape check_common(const char* tag,
                 tag,
                 ": exactly one of topk / cdfthreshd must be > 0");
     TORCH_CHECK(topk <= 1.0f && cdfthreshd <= 1.0f, tag, ": topk / cdfthreshd must be <= 1");
-    const int64_t num_k_blocks = (k.size(1) + kBlockSize - 1) / kBlockSize;
+    const int64_t num_k_blocks = (k.size(1) + k_block_size - 1) / k_block_size;
     TORCH_CHECK(num_k_blocks <= kMaxKBlocks,
                 tag,
                 ": seqlen_k=",
                 k.size(1),
                 " exceeds the supported maximum of ",
-                kMaxKBlocks * kBlockSize,
+                kMaxKBlocks * k_block_size,
                 " tokens");
     return Shape{static_cast<int>(q.size(0)),
                  static_cast<int>(q.size(1)),
@@ -177,7 +178,6 @@ void fill_common(Args& a,
     a.mask_type         = static_cast<ck_tile::index_t>(mask.type);
     a.causal_type       = is_causal ? 1 : 0; // top-left
     a.attention_sink    = attention_sink;
-    a.pp_block_size     = kBlockSize;
 }
 
 sparge_hyperparam_args make_hp(float topk,
@@ -200,13 +200,15 @@ sparge_hyperparam_args make_hp(float topk,
 at::Tensor sparsity_tensor(bool requested,
                            const Shape& s,
                            const at::Tensor& workspace,
-                           std::size_t vbn_off)
+                           std::size_t vbn_off,
+                           int q_block_size,
+                           int k_block_size)
 {
     float sparsity = -1.0f;
     if(requested)
     {
-        const int64_t nq     = (s.seqlen_q + kBlockSize - 1) / kBlockSize;
-        const int64_t nk     = (s.seqlen_k + kBlockSize - 1) / kBlockSize;
+        const int64_t nq     = (s.seqlen_q + q_block_size - 1) / q_block_size;
+        const int64_t nk     = (s.seqlen_k + k_block_size - 1) / k_block_size;
         const at::Tensor vbn = at::from_blob(
             static_cast<char*>(workspace.data_ptr()) + vbn_off,
             {s.batch, s.nhead_q, nq},
@@ -233,7 +235,7 @@ std::vector<at::Tensor> sparge_fwd(const at::Tensor& q,
                                    bool return_sparsity)
 {
     const char* tag = "sparge_attn";
-    const Shape s   = check_common(tag, q, k, v, is_causal, topk, cdfthreshd);
+    const Shape s   = check_common(tag, q, k, v, is_causal, topk, cdfthreshd, kBlockSize);
     TORCH_CHECK(q.dtype() == at::kHalf || q.dtype() == at::kBFloat16,
                 tag,
                 ": q/k/v must be float16 or bfloat16");
@@ -257,6 +259,7 @@ std::vector<at::Tensor> sparge_fwd(const at::Tensor& q,
 
     fmha_sparge_fwd_args args;
     fill_common(args, s, q, k, v, out, scale, mask, is_causal, attention_sink);
+    args.pp_block_size = kBlockSize;
     args.hp = make_hp(topk, cdfthreshd, simthreshd, pvthreshd, /*smooth_k=*/false);
 
     const auto ws        = compute_sparge_workspace_layout(args);
@@ -271,7 +274,7 @@ std::vector<at::Tensor> sparge_fwd(const at::Tensor& q,
                 traits.data_type,
                 " causal=",
                 is_causal);
-    return {out, sparsity_tensor(return_sparsity, s, workspace, ws.vbn_off)};
+    return {out, sparsity_tensor(return_sparsity, s, workspace, ws.vbn_off, kBlockSize, kBlockSize)};
 }
 
 std::vector<at::Tensor> sparge_sage_fwd(const at::Tensor& q,
@@ -287,11 +290,25 @@ std::vector<at::Tensor> sparge_sage_fwd(const at::Tensor& q,
                                         bool attention_sink,
                                         bool smooth_k,
                                         bool qk_fp8,
+                                        bool quantize_v,
+                                        int64_t q_block_tokens,
                                         bool return_sparsity)
 {
     const char* tag = "sparge_sage_attn";
-    const Shape s   = check_common(tag, q, k, v, is_causal, topk, cdfthreshd);
-    TORCH_CHECK(q.dtype() == at::kBFloat16, tag, ": q/k/v must be bfloat16");
+    const Shape s =
+        check_common(tag, q, k, v, is_causal, topk, cdfthreshd, kSpargeSageKBlockSize);
+    const bool is_bf16 = q.dtype() == at::kBFloat16;
+    TORCH_CHECK(is_bf16 || q.dtype() == at::kHalf, tag, ": q/k/v must be float16 or bfloat16");
+    TORCH_CHECK(is_bf16 || !quantize_v, tag, ": FP8 V (quantize_v) requires bfloat16 inputs");
+    TORCH_CHECK(quantize_v || !qk_fp8, tag, ": FP8 Q/K (qk_fp8) requires quantize_v");
+    TORCH_CHECK(q_block_tokens == kSpargeSageQTileSize ||
+                    q_block_tokens == 2 * kSpargeSageQTileSize,
+                tag,
+                ": q_block_tokens must be 128 or 256, got ",
+                q_block_tokens);
+    TORCH_CHECK(q_block_tokens == kSpargeSageQTileSize || simthreshd <= 0.0f,
+                tag,
+                ": q_block_tokens=256 requires the similarity gate off (simthreshd <= 0)");
 
     const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard{q.device()};
     const hipStream_t stream = at::hip::getCurrentHIPStream();
@@ -307,30 +324,35 @@ std::vector<at::Tensor> sparge_sage_fwd(const at::Tensor& q,
 #else
     const auto fp8_dtype = at::ScalarType::Float8_e4m3fnuz;
 #endif
-    const float fp8_max =
-        ck_tile::type_convert<float>(ck_tile::numeric<ck_tile::fp8_t>::max());
-    const at::Tensor v_amax    = v.abs().amax({1}).to(at::kFloat); // [b, hk, dv], exact in bf16
-    const at::Tensor v_descale = at::where(v_amax > 0, v_amax / fp8_max, at::ones_like(v_amax))
-                                     .contiguous();
-    const at::Tensor v_fp8 = at::empty(v.sizes(), v.options().dtype(fp8_dtype));
+    at::Tensor v_dev = v;
+    at::Tensor v_descale;
+    if(quantize_v)
     {
-        const long num_groups = static_cast<long>(v.numel() / 8);
-        const unsigned block  = 256;
-        hipLaunchKernelGGL(quant_v_fp8_kernel,
-                           dim3(static_cast<unsigned>((num_groups + block - 1) / block)),
-                           dim3(block),
-                           0,
-                           stream,
-                           reinterpret_cast<const ck_tile::bf16_t*>(v.data_ptr()),
-                           static_cast<long>(v.stride(0)),
-                           static_cast<long>(v.stride(1)),
-                           static_cast<long>(v.stride(2)),
-                           reinterpret_cast<const float*>(v_descale.data_ptr()),
-                           reinterpret_cast<ck_tile::fp8_t*>(v_fp8.data_ptr()),
-                           s.seqlen_k,
-                           s.nhead_k,
-                           num_groups,
-                           fp8_max);
+        const float fp8_max =
+            ck_tile::type_convert<float>(ck_tile::numeric<ck_tile::fp8_t>::max());
+        const at::Tensor v_amax = v.abs().amax({1}).to(at::kFloat); // [b, hk, dv], exact in bf16
+        v_descale               = at::where(v_amax > 0, v_amax / fp8_max, at::ones_like(v_amax))
+                                         .contiguous();
+        v_dev = at::empty(v.sizes(), v.options().dtype(fp8_dtype));
+        {
+            const long num_groups = static_cast<long>(v.numel() / 8);
+            const unsigned block  = 256;
+            hipLaunchKernelGGL(quant_v_fp8_kernel,
+                               dim3(static_cast<unsigned>((num_groups + block - 1) / block)),
+                               dim3(block),
+                               0,
+                               stream,
+                               reinterpret_cast<const ck_tile::bf16_t*>(v.data_ptr()),
+                               static_cast<long>(v.stride(0)),
+                               static_cast<long>(v.stride(1)),
+                               static_cast<long>(v.stride(2)),
+                               reinterpret_cast<const float*>(v_descale.data_ptr()),
+                               reinterpret_cast<ck_tile::fp8_t*>(v_dev.data_ptr()),
+                               s.seqlen_k,
+                               s.nhead_k,
+                               num_groups,
+                               fp8_max);
+        }
     }
 
     // smooth_k: per-(batch, kv_head, channel) K mean, subtracted from K before quantization.
@@ -341,15 +363,18 @@ std::vector<at::Tensor> sparge_sage_fwd(const at::Tensor& q,
     fmha_sparge_sage_fwd_traits traits;
     traits.hdim_q        = kHeadDim;
     traits.hdim_v        = kHeadDim;
-    traits.data_type     = qk_fp8 ? "fp8bf16" : "i8fp8bf16";
+    traits.data_type     = !quantize_v ? (is_bf16 ? "i8bf16" : "i8fp16")
+                                       : (qk_fp8 ? "fp8bf16" : "i8fp8bf16");
     traits.qscale        = "perwarp";
     traits.is_group_mode = false;
     traits.has_mask      = is_causal;
     traits.bias_type     = 0;
 
     fmha_sparge_sage_fwd_args args;
-    fill_common(args, s, q, k, v_fp8, out, scale, mask, is_causal, attention_sink);
-    args.v_descale_ptr          = v_descale.data_ptr();
+    fill_common(args, s, q, k, v_dev, out, scale, mask, is_causal, attention_sink);
+    args.q_block_size           = static_cast<ck_tile::index_t>(q_block_tokens);
+    args.k_block_size           = kSpargeSageKBlockSize;
+    args.v_descale_ptr          = quantize_v ? v_descale.data_ptr() : nullptr;
     args.nhead_stride_v_descale = kHeadDim;
     args.batch_stride_v_descale = s.nhead_k * kHeadDim;
     args.km_ptr                 = smooth_k ? km.data_ptr() : nullptr;
@@ -368,7 +393,13 @@ std::vector<at::Tensor> sparge_sage_fwd(const at::Tensor& q,
                 " causal=",
                 is_causal);
 
-    return {out, sparsity_tensor(return_sparsity, s, workspace, ws.base.vbn_off)};
+    return {out,
+            sparsity_tensor(return_sparsity,
+                            s,
+                            workspace,
+                            ws.base.vbn_off,
+                            static_cast<int>(q_block_tokens),
+                            kSpargeSageKBlockSize)};
 }
 
 } // namespace ck_sparge

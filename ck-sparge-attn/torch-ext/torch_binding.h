@@ -35,4 +35,6 @@ std::vector<at::Tensor> sparge_sage_fwd(const at::Tensor& q,
                                         bool attention_sink,
                                         bool smooth_k,
                                         bool qk_fp8,
+                                        bool quantize_v,
+                                        int64_t q_block_tokens,
                                         bool return_sparsity);

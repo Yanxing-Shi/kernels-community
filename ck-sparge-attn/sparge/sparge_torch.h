@@ -30,9 +30,9 @@ std::vector<at::Tensor> sparge_fwd(const at::Tensor& q, // [b, sq, hq, 128] fp16
                                    bool attention_sink,
                                    bool return_sparsity);
 
-std::vector<at::Tensor> sparge_sage_fwd(const at::Tensor& q, // [b, sq, hq, 128] bf16
-                                        const at::Tensor& k, // [b, sk, hk, 128] bf16
-                                        const at::Tensor& v, // [b, sk, hk, 128] bf16
+std::vector<at::Tensor> sparge_sage_fwd(const at::Tensor& q, // [b, sq, hq, 128] bf16/fp16
+                                        const at::Tensor& k, // [b, sk, hk, 128]
+                                        const at::Tensor& v, // [b, sk, hk, 128]
                                         std::optional<at::Tensor> out,
                                         float softmax_scale,
                                         bool is_causal,
@@ -43,6 +43,8 @@ std::vector<at::Tensor> sparge_sage_fwd(const at::Tensor& q, // [b, sq, hq, 128]
                                         bool attention_sink,
                                         bool smooth_k,
                                         bool qk_fp8,
+                                        bool quantize_v,
+                                        int64_t q_block_tokens,
                                         bool return_sparsity);
 
 } // namespace ck_sparge

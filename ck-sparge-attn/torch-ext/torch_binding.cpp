@@ -36,6 +36,8 @@ std::vector<at::Tensor> sparge_sage_fwd(const at::Tensor& q,
                                         bool attention_sink,
                                         bool smooth_k,
                                         bool qk_fp8,
+                                        bool quantize_v,
+                                        int64_t q_block_tokens,
                                         bool return_sparsity);
 } // namespace ck_sparge
 
@@ -79,6 +81,8 @@ std::vector<at::Tensor> sparge_sage_fwd(const at::Tensor& q,
                                         bool attention_sink,
                                         bool smooth_k,
                                         bool qk_fp8,
+                                        bool quantize_v,
+                                        int64_t q_block_tokens,
                                         bool return_sparsity)
 {
     return ck_sparge::sparge_sage_fwd(q,
@@ -94,6 +98,8 @@ std::vector<at::Tensor> sparge_sage_fwd(const at::Tensor& q,
                                       attention_sink,
                                       smooth_k,
                                       qk_fp8,
+                                      quantize_v,
+                                      q_block_tokens,
                                       return_sparsity);
 }
 
@@ -128,6 +134,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops)
             "bool attention_sink, "
             "bool smooth_k, "
             "bool qk_fp8, "
+            "bool quantize_v, "
+            "int q_block_tokens, "
             "bool return_sparsity) -> Tensor[]");
     ops.impl("sparge_sage_fwd", torch::kCUDA, &sparge_sage_fwd);
 }

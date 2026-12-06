@@ -6,8 +6,8 @@ exposed:
 
 * :func:`sparge_attn` keeps Q/K/V in fp16/bf16.
 * :func:`sparge_sage_attn` additionally runs the selected blocks on quantized
-  MFMA (INT8 or FP8 Q/K, per-channel FP8 V), SageAttention style. It needs
-  gfx950 (MI350 series) and bfloat16 inputs.
+  MFMA (INT8 or FP8 Q/K, V in per-channel FP8 or left unquantized),
+  SageAttention style. It needs gfx950 (MI350 series).
 
 Both are approximate: validate output quality against dense attention before
 relying on a given ``topk``.
@@ -22,6 +22,8 @@ from ._ops import ops
 
 _LAYOUTS = ("NHD", "HND")
 _QK_DTYPES = ("int8", "fp8")
+_SAGE_Q_BLOCK_TOKENS = (128, 256)
+_SAGE_K_BLOCK_TOKENS = (64,)
 
 
 def _to_nhd(t: Tensor, tensor_layout: str) -> Tensor:
@@ -128,20 +130,38 @@ def sparge_sage_attn(
     attention_sink: bool = False,
     tensor_layout: str = "HND",
     qk_dtype: str = "int8",
+    q_block_tokens: int = 128,
+    k_block_tokens: int = 64,
+    quantize_v: bool = True,
     return_sparsity: bool = False,
 ) -> Union[Tensor, Tuple[Tensor, float]]:
-    """Block-sparse attention on quantized Q/K/V (gfx950, bfloat16 only).
+    """Block-sparse attention on quantized Q/K (gfx950).
 
     Same arguments as :func:`sparge_attn`, plus:
 
     Args:
         smooth_k: subtract the per-channel mean of K before quantizing it.
-        qk_dtype: ``"int8"`` or ``"fp8"`` quantization for Q and K. V is always
-            quantized to per-channel FP8.
+        qk_dtype: ``"int8"`` or ``"fp8"`` quantization for Q and K. ``"fp8"``
+            requires ``quantize_v=True``.
+        q_block_tokens: tokens per Q block of the predicted mask, 128 or 256.
+            256 requires the similarity gate off (``simthreshd1 <= 0``).
+        k_block_tokens: tokens per K block of the predicted mask, 64.
+        quantize_v: quantize V to per-channel FP8 (bfloat16 inputs only). When
+            false V stays in the input dtype, float16 or bfloat16.
     """
     _check(q, k, v, tensor_layout, dropout_p, attn_mask)
     if qk_dtype not in _QK_DTYPES:
         raise ValueError(f"qk_dtype must be one of {_QK_DTYPES}, got {qk_dtype!r}.")
+    if q_block_tokens not in _SAGE_Q_BLOCK_TOKENS:
+        raise ValueError(f"q_block_tokens must be one of {_SAGE_Q_BLOCK_TOKENS}, got {q_block_tokens!r}.")
+    if k_block_tokens not in _SAGE_K_BLOCK_TOKENS:
+        raise ValueError(f"k_block_tokens must be one of {_SAGE_K_BLOCK_TOKENS}, got {k_block_tokens!r}.")
+    if q_block_tokens != 128 and simthreshd1 > 0:
+        raise ValueError("q_block_tokens=256 requires simthreshd1 <= 0.")
+    if qk_dtype == "fp8" and not quantize_v:
+        raise ValueError('qk_dtype="fp8" requires quantize_v=True.')
+    if quantize_v and q.dtype != torch.bfloat16:
+        raise ValueError("quantize_v=True requires bfloat16 inputs.")
     topk_, cdf_ = _select(topk, cdfthreshd)
     out, sparsity = ops.sparge_sage_fwd(
         _to_nhd(q, tensor_layout),
@@ -157,6 +177,8 @@ def sparge_sage_attn(
         bool(attention_sink),
         bool(smooth_k),
         qk_dtype == "fp8",
+        bool(quantize_v),
+        int(q_block_tokens),
         bool(return_sparsity),
     )
     return _finish(out, sparsity, tensor_layout, return_sparsity)

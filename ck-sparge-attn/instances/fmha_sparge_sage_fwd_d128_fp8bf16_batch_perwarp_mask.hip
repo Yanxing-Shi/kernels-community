@@ -14,7 +14,12 @@
 
 using cfg = SpargeSageFp8Bf16;
 
-using sage_block_tile = ck_tile::sequence<128, 128, 32, 128, 32, 128>;
+// M0 = 128 (Q tile), N0 = 64 (K tile == K routing block, official SpargeAttn BLKK). K0 = 64 rather
+// than 32: the async K copy to LDS issues whole 16-byte loads per lane, and a 64 x 32 one-byte
+// tile is only half an issue for 256 lanes, so the head dim is walked in two 64-wide steps.
+// The PV gemm walks the K tokens in K1 = 32 steps: one 32x32x32 MFMA for FP8 V, two 32x32x16
+// MFMAs for bf16 / fp16 V.
+using sage_block_tile = ck_tile::sequence<128, 64, 64, 128, 32, 128>;
 using sage_shape = ck_tile::TileSageAttnShape<sage_block_tile,
                        ck_tile::sequence<4, 1, 1>,
                        ck_tile::sequence<32, 32, 32>,
@@ -47,9 +52,13 @@ using sage_epilogue = ck_tile::Default2DEpilogue<
 using sage_kernel = ck_tile::FmhaFwdSpargeSageKernel<sage_pipeline, sage_epilogue,
                        ck_tile::BlockAttentionBiasEnum::NO_BIAS>;
 
+// Preprocess token blocks: K on its 64-token routing block, Q on the 128-token Q tile.
 using pp_fused_kernel = ck_tile::FmhaFwdSpargePreprocessFusedKernel<
     cfg::InputDataType, false, 256,
-    ck_tile::BlockSageAttentionQuantScaleEnum::PERWARP, cfg::QDataType>;
+    ck_tile::BlockSageAttentionQuantScaleEnum::PERWARP, cfg::QDataType,
+    sage_shape::kN0, sage_shape::kM0>;
+// q_block_size == 256: merge pairs of 128-token Q means into the routing-block means.
+using mean_merge_kernel = ck_tile::FmhaFwdSpargeMeanMergeKernel<false>;
 // Mask prediction, sort capacity multi-variant (256/512/1024) dispatched by seqlen.
 template <ck_tile::index_t kMaxKBlocksPow2>
 using mask_kernel_t = ck_tile::FmhaFwdSpargeMaskPredictionKernel<false, kMaxKBlocksPow2, 256>;
@@ -63,7 +72,8 @@ static constexpr bool kIsPerTensor =
 using sage_trait_ = fmha_sparge_sage_fwd_traits_<128, cfg::InputDataType,
                        ck_tile::BlockSageAttentionQuantScaleEnum::PERWARP,
                        true, false,
-                       ck_tile::BlockAttentionBiasEnum::NO_BIAS, true>;
+                       ck_tile::BlockAttentionBiasEnum::NO_BIAS, true,
+                       false>;
 
 template<>
 float fmha_sparge_sage_fwd_<sage_trait_>(const ck_tile::stream_config& s,
@@ -75,8 +85,40 @@ float fmha_sparge_sage_fwd_<sage_trait_>(const ck_tile::stream_config& s,
 
     constexpr bool kIsGroup = false;
 
-    const ck_tile::index_t num_k_blocks = (a.seqlen_k + a.pp_block_size - 1) / a.pp_block_size;
-    const ck_tile::index_t num_q_blocks = (a.seqlen_q + a.pp_block_size - 1) / a.pp_block_size;
+    // Routing geometry: K block == K tile; Q block == 1 or 2 Q tiles (the Q preprocess block).
+    constexpr ck_tile::index_t kQTile  = sage_shape::kM0;
+    constexpr ck_tile::index_t kKBlock = sage_shape::kN0;
+    static_assert(kQTile == kSpargeSageQTileSize && kKBlock == kSpargeSageKBlockSize);
+    if(a.k_block_size != kKBlock || (a.q_block_size != kQTile && a.q_block_size != 2 * kQTile))
+    {
+        std::cerr << "[sparge_sage] unsupported block sizes: q_block_size=" << a.q_block_size
+                  << " (supported: " << kQTile << ", " << 2 * kQTile << "), k_block_size="
+                  << a.k_block_size << " (supported: " << kKBlock << ")\n";
+        return -1.0f;
+    }
+    if(a.block_scale_size_k <= 0 || a.block_scale_size_k > kKBlock ||
+       a.block_scale_size_q <= 0 || a.block_scale_size_q > kQTile)
+    {
+        std::cerr << "[sparge_sage] block_scale_size_q/k (" << a.block_scale_size_q << ", "
+                  << a.block_scale_size_k << ") must be within the Q tile (" << kQTile
+                  << ") / K block (" << kKBlock << ")\n";
+        return -1.0f;
+    }
+    const ck_tile::index_t q_tiles_per_block = a.q_block_size / kQTile;
+    const bool merge_q_means = q_tiles_per_block > 1;
+    if(merge_q_means && a.hp.simthreshold > 0.0f)
+    {
+        // The 256-token Q means are merged from 128-token means; the cosine self-similarity of a
+        // 256-token block cannot be derived from its two halves.
+        std::cerr << "[sparge_sage] q_block_size=" << a.q_block_size
+                  << " requires the similarity gate off (simthreshold <= 0), got simthreshold="
+                  << a.hp.simthreshold << "\n";
+        return -1.0f;
+    }
+
+    const ck_tile::index_t num_k_blocks = (a.seqlen_k + a.k_block_size - 1) / a.k_block_size;
+    const ck_tile::index_t num_q_blocks = (a.seqlen_q + a.q_block_size - 1) / a.q_block_size;
+    const ck_tile::index_t num_q_pp_blocks = (a.seqlen_q + kQTile - 1) / kQTile;
 
     const auto ws = kIsGroup ? compute_sparge_sage_workspace_layout_group(a)
                              : compute_sparge_sage_workspace_layout(a);
@@ -84,6 +126,8 @@ float fmha_sparge_sage_fwd_<sage_trait_>(const ck_tile::stream_config& s,
     char* workspace = reinterpret_cast<char*>(a.workspace_ptr);
     float*   d_k_means = reinterpret_cast<float*>(workspace + ws.base.k_means_off);
     float*   d_q_means = reinterpret_cast<float*>(workspace + ws.base.q_means_off);
+    // 128-token Q means; the same buffer as d_q_means unless they get merged.
+    float*   d_q_pp_means = reinterpret_cast<float*>(workspace + ws.q_pp_means_off);
     int32_t* d_lut     = reinterpret_cast<int32_t*>(workspace + ws.base.lut_off);
     int32_t* d_vbn     = reinterpret_cast<int32_t*>(workspace + ws.base.vbn_off);
     cfg::QDataType* d_q_quant = reinterpret_cast<cfg::QDataType*>(workspace + ws.q_quant_off);
@@ -104,7 +148,7 @@ float fmha_sparge_sage_fwd_<sage_trait_>(const ck_tile::stream_config& s,
     pp_kargs.k.nhead            = a.nhead_k;
     pp_kargs.k.seqlen           = a.seqlen_k;
     pp_kargs.k.hdim             = a.hdim_q;
-    pp_kargs.k.block_size       = a.pp_block_size;
+    pp_kargs.k.block_size       = a.k_block_size;
     pp_kargs.k.num_blocks       = num_k_blocks;
     pp_kargs.k.batch_stride     = a.batch_stride_k;
     pp_kargs.k.head_stride      = a.nhead_stride_k;
@@ -118,14 +162,14 @@ float fmha_sparge_sage_fwd_<sage_trait_>(const ck_tile::stream_config& s,
     pp_kargs.k.num_block_scale  = static_cast<ck_tile::index_t>(ws.num_block_scale_k);
 
     pp_kargs.q.data             = a.q_ptr;
-    pp_kargs.q.means            = d_q_means;
+    pp_kargs.q.means            = d_q_pp_means;
     pp_kargs.q.sim              = d_q_sim;
     pp_kargs.q.batch            = a.batch;
     pp_kargs.q.nhead            = a.nhead_q;
     pp_kargs.q.seqlen           = a.seqlen_q;
     pp_kargs.q.hdim             = a.hdim_q;
-    pp_kargs.q.block_size       = a.pp_block_size;
-    pp_kargs.q.num_blocks       = num_q_blocks;
+    pp_kargs.q.block_size       = kQTile;
+    pp_kargs.q.num_blocks       = num_q_pp_blocks;
     pp_kargs.q.batch_stride     = a.batch_stride_q;
     pp_kargs.q.head_stride      = a.nhead_stride_q;
     pp_kargs.q.seq_stride       = a.stride_q;
@@ -146,11 +190,35 @@ float fmha_sparge_sage_fwd_<sage_trait_>(const ck_tile::stream_config& s,
         pp_kargs.q.seqlen_ptr         = static_cast<const int32_t*>(a.seqlen_q_ptr);
         pp_kargs.q.seqstart_block_ptr = static_cast<const int32_t*>(a.seqstart_q_block_ptr);
         pp_kargs.q.total_blocks       = a.total_q_blocks;
+        // The Q block table counts routing blocks; each holds q_tiles_per_block 128-token blocks.
+        pp_kargs.q.pp_per_block       = q_tiles_per_block;
     }
 
     auto pp_callable = ck_tile::make_kernel<pp_fused_kernel::kBlockPerCu>(
         pp_fused_kernel{}, pp_fused_kernel::GridSize(pp_kargs), pp_fused_kernel::BlockSize(),
         pp_fused_kernel::GetSmemSize(a.hdim_q), pp_kargs);
+
+    // 1b. q_block_size == 256: 128-token Q means -> routing-block Q means.
+    ck_tile::SpargeMeanMergeKargs mm_kargs{};
+    mm_kargs.means_in      = d_q_pp_means;
+    mm_kargs.means_out     = d_q_means;
+    mm_kargs.batch         = a.batch;
+    mm_kargs.nhead         = a.nhead_q;
+    mm_kargs.seqlen        = a.seqlen_q;
+    mm_kargs.hdim          = a.hdim_q;
+    mm_kargs.pp_block_size = kQTile;
+    mm_kargs.num_pp_blocks = num_q_pp_blocks;
+    mm_kargs.num_blocks    = num_q_blocks;
+    if constexpr(kIsGroup)
+    {
+        mm_kargs.seqstart_ptr       = static_cast<const int32_t*>(a.seqstart_q_ptr);
+        mm_kargs.seqlen_ptr         = static_cast<const int32_t*>(a.seqlen_q_ptr);
+        mm_kargs.seqstart_block_ptr = static_cast<const int32_t*>(a.seqstart_q_block_ptr);
+        mm_kargs.total_blocks       = a.total_q_blocks;
+    }
+    auto mm_callable = ck_tile::make_kernel<mean_merge_kernel::kBlockPerCu>(
+        mean_merge_kernel{}, mean_merge_kernel::GridSize(mm_kargs),
+        mean_merge_kernel::BlockSize(), 0, mm_kargs);
 
     // 2. Mask prediction.
     ck_tile::SpargeMaskPredictionKargs mp_kargs{};
@@ -178,7 +246,8 @@ float fmha_sparge_sage_fwd_<sage_trait_>(const ck_tile::stream_config& s,
     mp_kargs.attention_sink      = a.attention_sink;
     mp_kargs.seqlen_q            = a.seqlen_q;
     mp_kargs.seqlen_k            = a.seqlen_k;
-    mp_kargs.block_size          = a.pp_block_size;
+    mp_kargs.block_size_q        = a.q_block_size;
+    mp_kargs.block_size_k        = a.k_block_size;
     mp_kargs.window_left         = a.window_size_left;
     mp_kargs.window_right        = a.window_size_right;
 
@@ -282,28 +351,34 @@ float fmha_sparge_sage_fwd_<sage_trait_>(const ck_tile::stream_config& s,
         qkquant_kernel{}, qkquant_kernel::GridSize(kq_kargs), qkquant_kernel::BlockSize(),
         qkquant_kernel::GetSmemSize(a.hdim_q), kq_kargs);
 
+    // Optional stages of the chain are launched through a wrapper that skips them at run time.
+    auto when = [](bool enabled, auto& callable) {
+        return [enabled, &callable](const ck_tile::stream_config& sc) {
+            if(enabled)
+                callable(sc);
+        };
+    };
+
     // Pick smallest covering sort capacity; with_quant adds the PERTENSOR Q/K quant kernels.
     auto dispatch_chain = [&](auto&& attn_callable, bool with_quant) -> float {
         auto run = [&](auto cap_const) -> float {
             auto mp_callable = make_mp(cap_const);
-            if(use_score_kernel)
-            {
-                if(with_quant)
-                    return ck_tile::launch_kernel(s, pp_callable, sc_callable, mp_callable,
-                                                  qq_callable, kq_callable, attn_callable);
-                return ck_tile::launch_kernel(s, pp_callable, sc_callable, mp_callable,
-                                              attn_callable);
-            }
-            if(with_quant)
-                return ck_tile::launch_kernel(s, pp_callable, mp_callable,
-                                              qq_callable, kq_callable, attn_callable);
-            return ck_tile::launch_kernel(s, pp_callable, mp_callable, attn_callable);
+            return ck_tile::launch_kernel(s,
+                                          pp_callable,
+                                          when(merge_q_means, mm_callable),
+                                          when(use_score_kernel, sc_callable),
+                                          mp_callable,
+                                          when(with_quant, qq_callable),
+                                          when(with_quant, kq_callable),
+                                          attn_callable);
         };
         if(num_k_blocks <= 256)  return run(ck_tile::number<256>{});
         if(num_k_blocks <= 512)  return run(ck_tile::number<512>{});
-        if(num_k_blocks <= 1024) return run(ck_tile::number<1024>{});
+        if(num_k_blocks <= kSpargeSageMaxSortBlocks) return run(ck_tile::number<1024>{});
         std::cerr << "[sparge_sage] seqlen_k too large: num_k_blocks=" << num_k_blocks
-                  << " exceeds max sort capacity 1024 (131072 tokens @ block_size=128)\n";
+                  << " exceeds max sort capacity " << kSpargeSageMaxSortBlocks << " ("
+                  << kSpargeSageMaxSortBlocks * a.k_block_size << " tokens @ k_block_size="
+                  << a.k_block_size << ")\n";
         return -1.0f;
     };
 
@@ -351,6 +426,7 @@ float fmha_sparge_sage_fwd_<sage_trait_>(const ck_tile::stream_config& s,
         attn_kargs.pvthreshd              = a.hp.pvthreshd;
         attn_kargs.pvthreshd_per_head_ptr = a.hp.pvthreshd_per_head_ptr;
         attn_kargs.logits_soft_cap        = a.logits_soft_cap;
+        attn_kargs.q_tiles_per_block      = q_tiles_per_block;
 
         auto attn_grids = sage_kernel::GridSize(a.batch, a.nhead_q, a.max_seqlen_q, a.hdim_v);
         auto attn_callable = ck_tile::make_kernel<sage_kernel::kBlockPerCu>(
@@ -395,6 +471,7 @@ float fmha_sparge_sage_fwd_<sage_trait_>(const ck_tile::stream_config& s,
         attn_kargs.pvthreshd              = a.hp.pvthreshd;
         attn_kargs.pvthreshd_per_head_ptr = a.hp.pvthreshd_per_head_ptr;
         attn_kargs.logits_soft_cap        = a.logits_soft_cap;
+        attn_kargs.q_tiles_per_block      = q_tiles_per_block;
 
         auto attn_grids = sage_kernel::GridSize(a.batch, a.nhead_q, a.max_seqlen_q, a.hdim_v);
         auto attn_callable = ck_tile::make_kernel<sage_kernel::kBlockPerCu>(

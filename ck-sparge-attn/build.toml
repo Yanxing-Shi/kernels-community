@@ -434,6 +434,10 @@ src = [
     "instances/fmha_sparge_sage_fwd_api.hip",
     "instances/fmha_sparge_sage_fwd_d128_fp8bf16_batch_perwarp.hip",
     "instances/fmha_sparge_sage_fwd_d128_fp8bf16_batch_perwarp_mask.hip",
+    "instances/fmha_sparge_sage_fwd_d128_i8bf16_batch_perwarp.hip",
+    "instances/fmha_sparge_sage_fwd_d128_i8bf16_batch_perwarp_mask.hip",
+    "instances/fmha_sparge_sage_fwd_d128_i8fp16_batch_perwarp.hip",
+    "instances/fmha_sparge_sage_fwd_d128_i8fp16_batch_perwarp_mask.hip",
     "instances/fmha_sparge_sage_fwd_d128_i8fp8bf16_batch_perwarp.hip",
     "instances/fmha_sparge_sage_fwd_d128_i8fp8bf16_batch_perwarp_mask.hip",
 ]
