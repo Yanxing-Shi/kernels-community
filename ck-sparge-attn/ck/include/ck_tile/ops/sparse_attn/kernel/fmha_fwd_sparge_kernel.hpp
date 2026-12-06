@@ -62,13 +62,14 @@ struct SpargePreprocessOneSideKargs
     index_t pp_per_block = 1;
 
     // Quant outputs (sparge_sage): int8 buffer is dense [batch, nhead, seqlen, hdim] in batch mode
-    // and mirrors the raw input token layout in group mode; scale_out is
-    // [batch, nhead, num_block_scale],
+    // and head-major packed [nhead, total_tokens, hdim] in group mode (quant_head_stride =
+    // total_tokens * hdim); scale_out is [batch, nhead, num_block_scale],
     // num_block_scale = ceil(seqlen / tokens_per_scale).
-    int8_t* quant_out        = nullptr;
-    float* scale_out         = nullptr;
-    index_t tokens_per_scale = 0; // PERWARP: Q=32, K=64
-    index_t num_block_scale  = 0; // ceil(seqlen / tokens_per_scale) (batch mode)
+    int8_t* quant_out         = nullptr;
+    index_t quant_head_stride = 0; // group mode only
+    float* scale_out          = nullptr;
+    index_t tokens_per_scale  = 0; // PERWARP: Q=32, K=64
+    index_t num_block_scale   = 0; // ceil(seqlen / tokens_per_scale) (batch mode)
 };
 
 // Fused K+Q preprocess: one launch covers both sides. The grid x axis concatenates the K
@@ -244,8 +245,14 @@ struct FmhaFwdSpargePreprocessOneSideKernel
                 // quant origin = (batch, head) seq start; pipeline re-applies the block window.
                 if constexpr(kIsGroupMode)
                 {
-                    pp.quant_out = reinterpret_cast<QuantType*>(kargs.quant_out) + batch_offset +
-                                   static_cast<long_index_t>(head_id) * kargs.head_stride;
+                    // Group mode: the attention kernel reads the quant buffer head-major packed
+                    // [nhead, total_tokens, hdim] whatever the raw input layout is (same reason
+                    // as the batch branch below).
+                    pp.quant_stride_seq = kargs.hdim;
+                    pp.quant_out =
+                        reinterpret_cast<QuantType*>(kargs.quant_out) +
+                        static_cast<long_index_t>(kargs.seqstart_ptr[batch_id]) * kargs.hdim +
+                        static_cast<long_index_t>(head_id) * kargs.quant_head_stride;
                 }
                 else
                 {
@@ -1685,13 +1692,18 @@ struct FmhaFwdSpargeKernel
 #if CK_TILE_FMHA_FWD_FAST_EXP2
                 slope = slope * ck_tile::log2e_v<SaccDataType>;
 #endif
-                return ck_tile::make_alibi_from_lr_mask<SaccDataType, true>(
-                    slope,
-                    kHasMask ? kargs.window_size_left : -1,
-                    kHasMask ? kargs.window_size_right : 0,
-                    seqlen_q_actual,
-                    seqlen_k_actual,
-                    kHasMask ? kargs.mask_type : GenericAttentionMaskEnum::MASK_FROM_TOP_LEFT);
+                // Same convention as fmha_fwd: without a mask ALiBi is anchored bottom-right.
+                if constexpr(kHasMask)
+                    return ck_tile::make_alibi_from_lr_mask<SaccDataType, true>(
+                        slope,
+                        kargs.window_size_left,
+                        kargs.window_size_right,
+                        seqlen_q_actual,
+                        seqlen_k_actual,
+                        kargs.mask_type);
+                else
+                    return ck_tile::Alibi<SaccDataType, true>{
+                        slope, seqlen_q_actual, seqlen_k_actual, AlibiMode::FROM_BOTTOM_RIGHT};
             }
             else
             {

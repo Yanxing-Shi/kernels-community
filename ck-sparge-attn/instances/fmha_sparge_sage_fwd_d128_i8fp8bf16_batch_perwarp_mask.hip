@@ -32,7 +32,8 @@ using sage_traits = ck_tile::TileSageAttnTraits<true, true, true, true,
                        ck_tile::BlockSageAttentionQuantScaleEnum::PERWARP, -1, false>;
 
 using sage_variant = ck_tile::ComposedAttention<false * ck_tile::LOGITS_SOFT_CAP, true>;
-using sage_mask = ck_tile::GenericAttentionMask<true>;
+// IsLocal: a left window bound (t:l,r / b:l,r) is applied per token, not just per K block.
+using sage_mask = ck_tile::GenericAttentionMask<true, true>;
 
 using sage_problem = ck_tile::BlockSageAttnPipelineProblem<
     cfg::QDataType, cfg::KDataType, cfg::VDataType,
@@ -123,6 +124,17 @@ float fmha_sparge_sage_fwd_<sage_trait_>(const ck_tile::stream_config& s,
     const auto ws = kIsGroup ? compute_sparge_sage_workspace_layout_group(a)
                              : compute_sparge_sage_workspace_layout(a);
 
+    if(a.workspace_ptr == nullptr)
+    {
+        std::cerr << "[sparge_sage] workspace_ptr is null; allocate "
+                  << ws.total_bytes << " bytes (compute_sparge_sage_workspace_layout[_group]).\n";
+        return -1.0f;
+    }
+    if(a.hdim_q != 128 || a.hdim_v != 128)
+    {
+        std::cerr << "[sparge_sage] only hdim_q = hdim_v = 128 is supported.\n";
+        return -1.0f;
+    }
     char* workspace = reinterpret_cast<char*>(a.workspace_ptr);
     float*   d_k_means = reinterpret_cast<float*>(workspace + ws.base.k_means_off);
     float*   d_q_means = reinterpret_cast<float*>(workspace + ws.base.q_means_off);
@@ -186,6 +198,8 @@ float fmha_sparge_sage_fwd_<sage_trait_>(const ck_tile::stream_config& s,
         pp_kargs.k.seqlen_ptr         = static_cast<const int32_t*>(a.seqlen_k_ptr);
         pp_kargs.k.seqstart_block_ptr = static_cast<const int32_t*>(a.seqstart_k_block_ptr);
         pp_kargs.k.total_blocks       = a.total_k_blocks;
+        pp_kargs.k.quant_head_stride  = a.total_k_tokens * a.hdim_q;
+        pp_kargs.q.quant_head_stride  = a.total_q_tokens * a.hdim_q;
         pp_kargs.q.seqstart_ptr       = static_cast<const int32_t*>(a.seqstart_q_ptr);
         pp_kargs.q.seqlen_ptr         = static_cast<const int32_t*>(a.seqlen_q_ptr);
         pp_kargs.q.seqstart_block_ptr = static_cast<const int32_t*>(a.seqstart_q_block_ptr);
@@ -391,9 +405,12 @@ float fmha_sparge_sage_fwd_<sage_trait_>(const ck_tile::stream_config& s,
         const ck_tile::index_t quant_nhead_stride_q = a.total_q_tokens * a.hdim_q;
         const ck_tile::index_t quant_nhead_stride_k = a.total_k_tokens * a.hdim_q;
 
-        // PERTENSOR: per-(b,h) scalar scale (nhead stride 1); other modes use block-packed (stride 0).
+        // PERTENSOR: one scale per (b,h), batch-major [batch, nhead]. Other modes are block-packed
+        // and addressed through the seqstart block tables (strides 0).
         const ck_tile::index_t pt_nhead_stride_q_descale = kIsPerTensor ? 1 : 0;
         const ck_tile::index_t pt_nhead_stride_k_descale = kIsPerTensor ? 1 : 0;
+        const ck_tile::index_t pt_batch_stride_q_descale = kIsPerTensor ? a.nhead_q : 0;
+        const ck_tile::index_t pt_batch_stride_k_descale = kIsPerTensor ? a.nhead_k : 0;
 
         auto attn_kargs = sage_kernel::MakeKargsGroup(
             d_q_quant, d_k_quant, a.v_ptr, a.o_ptr, d_lut, d_vbn,
@@ -404,6 +421,8 @@ float fmha_sparge_sage_fwd_<sage_trait_>(const ck_tile::stream_config& s,
             /*nhead_stride_q_descale*/ pt_nhead_stride_q_descale,
             /*nhead_stride_k_descale*/ pt_nhead_stride_k_descale,
             /*nhead_stride_v_descale*/ a.nhead_stride_v_descale,
+            /*batch_stride_q_descale*/ pt_batch_stride_q_descale,
+            /*batch_stride_k_descale*/ pt_batch_stride_k_descale,
             /*batch_stride_v_descale*/ a.batch_stride_v_descale,
             a.block_scale_size_q, a.block_scale_size_k,
             static_cast<const int32_t*>(a.seqstart_q_ptr),
@@ -416,12 +435,6 @@ float fmha_sparge_sage_fwd_<sage_trait_>(const ck_tile::stream_config& s,
             a.batch,
             a.window_size_left, a.window_size_right, a.mask_type,
             a.bias_ptr, a.stride_bias, a.nhead_stride_bias, a.batch_stride_bias);
-        // PERTENSOR group scale is per-(b,h) batch-major [batch, nhead]; override packed defaults.
-        if constexpr(kIsPerTensor)
-        {
-            attn_kargs.batch_stride_q_descale = a.nhead_q;
-            attn_kargs.batch_stride_k_descale = a.nhead_k;
-        }
         // Stage-2 pv-skip. Group per-head ptr is gated off by the runner (scalar-only MVP).
         attn_kargs.pvthreshd              = a.hp.pvthreshd;
         attn_kargs.pvthreshd_per_head_ptr = a.hp.pvthreshd_per_head_ptr;

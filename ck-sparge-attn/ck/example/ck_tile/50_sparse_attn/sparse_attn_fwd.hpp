@@ -23,6 +23,12 @@
 #define CK_TILE_SPARGE_USE_TRLOAD 0
 #endif
 
+// pv-skip granularity of the qr_async_trload_sparge instances, from get_trload_tile() in the
+// sparge codegen: each warp decides for its own Q rows (bm0 / rm0 = 128 / 4) and per K tile
+// (bn0 = 64, half a 128-token routing block).
+inline constexpr int kSpargeTrloadWarpQRows = 32;
+inline constexpr int kSpargeTrloadKTileSize = 64;
+
 namespace ck_tile {
 inline bool is_load_tr_supported() { return is_gfx95_supported(); }
 } // namespace ck_tile
@@ -529,6 +535,12 @@ struct fmha_sparge_fwd_args
 
     // Preprocess block size (BLKK = BLKQ); attention uses its own compile-time tile.
     ck_tile::index_t pp_block_size = 0;
+    // Group mode: K blocks of the longest sequence (selects the mask-prediction sort capacity).
+    // 0 falls back to ceil(seqlen_k / pp_block_size).
+    ck_tile::index_t max_k_blocks = 0;
+    // smooth_k: per-channel global K mean km[B, Hk, D] (fp32) that centres K for the block
+    // self-similarity gate. nullptr = no centring.
+    const void* km_ptr = nullptr;
 
     ck_tile::index_t causal_type = 0;
     bool attention_sink          = false;
